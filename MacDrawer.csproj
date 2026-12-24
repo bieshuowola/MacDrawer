@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\Brand\MacDrawer.ico</ApplicationIcon>
+    <WindowsSdkPackageVersion>10.0.19041.56</WindowsSdkPackageVersion>
+    <RollForward>LatestMajor</RollForward>
+    <DefaultItemExcludes>$(DefaultItemExcludes);.scratch/**;backup/**;tools/**</DefaultItemExcludes>
+    <Version>1.1.4</Version>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <AssemblyName>MacDrawer</AssemblyName>
+    <RootNamespace>MacDrawer</RootNamespace>
+    <Product>MacDrawer</Product>
+    <Company>MacDrawer</Company>
+    <Description>纯净桌面抽屉应用</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="Assets\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Assets\Brand\MacDrawer.ico" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MacDrawerReleaseRepository)' != '' And '$(MacDrawerUpdatePublicKey)' != ''">
+    <AssemblyMetadata Include="MacDrawerReleaseRepository" Value="$(MacDrawerReleaseRepository)" />
+    <AssemblyMetadata Include="MacDrawerUpdatePublicKey" Value="$(MacDrawerUpdatePublicKey)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MacDrawerBuildSequence)' != '' And '$(MacDrawerBuildFingerprint)' != ''">
+    <AssemblyMetadata Include="MacDrawerBuildSequence" Value="$(MacDrawerBuildSequence)" />
+    <AssemblyMetadata Include="MacDrawerBuildFingerprint" Value="$(MacDrawerBuildFingerprint)" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,46 @@
+# Build & publish outputs
+bin/
+obj/
+release/
+*.pdb
+*.nupkg
+
+# Local IDE & user settings
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.cache
+
+# Local backups, scratch & test artifacts
+backup/
+.scratch/
+tools/
+test-results/
+verification/
+self-test-artifacts/
+
+# Personal config, logs & diagnostics
+config.json
+config.json.*
+arrangements/
+diagnostics/
+*.log
+*.err
+*.exit
+*.tmp
+*.bak
+selftest-*.log
+selftest-*.err
+selftest-*.exit
+
+# Local workspace / agent-only files
+AGENTS.md
+PROJECT_STATUS.md
+run-selftest-*.ps1
+
+# OS metadata
+Thumbs.db
+desktop.ini
+.DS_Store
