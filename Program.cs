@@ -706,6 +706,7 @@ internal sealed class Controller : IDisposable
         DrawerClosing = true;
         modalGate.Current = null;
 
+        PointerSort.CancelActive();
         Drawer.CloseFolderImmediate();
         Drawer.FinishScrollForClose();
         bool instant = Store.Data.ReducedMotion || !Anim.Allowed || (!Drawer.IsVisible && !drawerMotion.IsAnimating);
@@ -1885,7 +1886,7 @@ internal sealed class Controller : IDisposable
     // ---------------------------------------------------------------- File Operations & Menus
     internal void CommitSort(IReadOnlyList<string> scope, string sourceId, int index)
     {
-        Store.SortScope(scope, sourceId, index);
+        if (!Store.SortScope(scope, sourceId, index)) { Drawer?.Render(); return; }
         SafeSave();
         Drawer?.ApplyCustomOrder(sourceId);
     }

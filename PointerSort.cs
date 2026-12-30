@@ -12,6 +12,8 @@ namespace MacDrawer;
 internal sealed class PointerSort
 {
     internal static PointerSort? Active;
+    internal static bool SkipLeftButtonPollingForTest;
+    internal static void CancelActive() => Active?.End(false);
     internal int Destination => destination;
     internal bool HasGap => nodes.Any(n => n.View != source && ReorderSpring.HasDisplacement(n.Shift));
 
@@ -52,10 +54,10 @@ internal sealed class PointerSort
     string? mergeHoverCandidateId;
     long mergeHoverStartedAt;
     Entry? activeMergeTarget;
-    string? folderSpringCandidateId;
-    long folderSpringStartedAt;
+    Action? finished;
+    string[] scope = Array.Empty<string>();
+    bool starting, releasePending;
     const int MergeHoverDwellMs = 220;
-    const int FolderSpringOpenDwellMs = 420;
 
     PointerSort(FrameworkElement root, GlassWindow window, Func<IReadOnlyList<FrameworkElement>> elements, ScrollViewer? scroll,
         Action<IReadOnlyList<string>, string, int> commit, Action<bool> state, Action click, Point down, Native.Point downScreen)
@@ -153,11 +155,33 @@ internal sealed class PointerSort
 
     void Start()
     {
+        if (starting || started || ended) return;
+        starting = true;
+        try { StartCore(); }
+        catch { End(false); throw; }
+        finally { starting = false; }
+    }
+
+    void StartCore()
+    {
+        if (ended || !window.IsVisible || window.Surface == null || (!SkipLeftButtonPollingForTest && (Native.GetAsyncKeyState(1) & 0x8000) == 0))
+        {
+            End(false);
+            return;
+        }
         focusBefore = Keyboard.FocusedElement;
         if (prepare != null && !CaptureOnFlatSurface()) { End(false); return; }
         started = true; moved = true; state(true); window.UpdateLayout(); initialScroll = scroll?.VerticalOffset ?? 0;
         if (ended) return;
-        foreach (var view in elements())
+        var views = elements().ToArray();
+        if (!views.Contains(source) || views.Any(v => v.Tag is not Entry || !v.IsDescendantOf(window.Surface!)))
+        {
+            End(false);
+            return;
+        }
+        scope = views.Select(v => ((Entry)v.Tag).Id).ToArray();
+        if (scope.Distinct().Count() != scope.Length) { End(false); return; }
+        foreach (var view in views)
         {
             var p = view.TransformToAncestor(window.Surface!).Transform(new Point());
             var shift = new TranslateTransform();
@@ -297,6 +321,8 @@ internal sealed class PointerSort
     void FlushGhostMove()
     {
         if (!ghostMovePending || ended || ghost is not { IsVisible: true } preview) return;
+        if (!window.IsVisible) { End(false); return; }
+        if (!SkipLeftButtonPollingForTest && Native.GetAsyncKeyState(1) >= 0) return;
         ghostMovePending = false;
         lastGhostMoveTick = System.Diagnostics.Stopwatch.GetTimestamp();
         MoveGhost(preview, pendingGhostPointer, VisualTreeHelper.GetDpi(preview), asyncPos: true);
@@ -376,6 +402,21 @@ internal sealed class PointerSort
     void Update(bool autoScroll = false)
     {
         if (ended || !started || ghost == null) return;
+        if (!window.IsVisible || window.Surface == null || !source.IsDescendantOf(window.Surface) ||
+            (!SkipLeftButtonPollingForTest && !source.IsMouseCaptured))
+        {
+            End(false);
+            return;
+        }
+        // The physical button can already be up while WPF's MouseUp is queued.
+        // Allow one input cycle, then cancel a genuinely missing release event.
+        if (!SkipLeftButtonPollingForTest && Native.GetAsyncKeyState(1) >= 0)
+        {
+            if (releasePending && autoScroll) End(false);
+            releasePending = true;
+            return;
+        }
+        releasePending = false;
         if (!hotkey && (Native.GetAsyncKeyState(27) & 0x8000) != 0) { End(false); return; }
         Native.GetCursorPos(out var raw);
         var p = window.Surface!.PointFromScreen(new Point(raw.X, raw.Y));
@@ -405,29 +446,8 @@ internal sealed class PointerSort
                 ClearMergeHover(drawer);
                 drawer.SetDropTarget(dropTarget);
                 ResetGap();
-                if (dropTarget.IsAppFolder && !IsMultiDrag && primary != null && !primary.IsAppFolder)
-                {
-                    long now = Environment.TickCount64;
-                    if (!string.Equals(folderSpringCandidateId, dropTarget.Id, StringComparison.Ordinal))
-                    {
-                        folderSpringCandidateId = dropTarget.Id;
-                        folderSpringStartedAt = now;
-                    }
-                    else if (now - folderSpringStartedAt >= FolderSpringOpenDwellMs)
-                    {
-                        string fid = dropTarget.Id;
-                        string eid = primary.Id;
-                        folderSpringCandidateId = null;
-                        End(false);
-                        owner.AddEntriesToFolder(fid, new[] { eid });
-                        owner.OpenFolder(fid);
-                        return;
-                    }
-                }
-                else folderSpringCandidateId = null;
                 return;
             }
-            folderSpringCandidateId = null;
             drawer.SetDropTarget(null);
 
             if (!IsMultiDrag && primary != null && !primary.IsAppFolder && sortAllowed?.Invoke() != false)
@@ -498,16 +518,17 @@ internal sealed class PointerSort
 
     internal static void StartSeamless(FrameworkElement root, GlassWindow window, Func<IReadOnlyList<FrameworkElement>> elements,
         ScrollViewer? scroll, Action<IReadOnlyList<string>, string, int> commit, Action<bool> state, Action? external,
-        bool reducedMotion, Controller owner, Func<bool>? sortAllowed)
+        bool reducedMotion, Controller owner, Func<bool>? sortAllowed, Action? finished = null)
     {
         Active?.End(false);
-        if (window.Surface == null) return;
+        if (window.Surface == null) { finished?.Invoke(); return; }
         Native.GetCursorPos(out var pointer);
         var surfacePos = window.Surface.PointFromScreen(new Point(pointer.X, pointer.Y));
         var session = new PointerSort(root, window, elements, scroll, commit, state, () => { }, surfacePos, pointer)
         {
             external = external,
             reducedMotion = reducedMotion,
+            finished = finished,
             owner = owner,
             sortAllowed = sortAllowed
         };
@@ -521,56 +542,61 @@ internal sealed class PointerSort
     {
         if (ended) return;
         ended = true;
-        Active = null;
+        if (Active == this) Active = null;
         timer.Stop();
-        ghostMovePending = false;
-        ghostFlushQueued = false;
-        if (hotkey) Native.UnregisterHotKey(window.Handle, 0x4D17);
-        if (hook != null) HwndSource.FromHwnd(window.Handle)?.RemoveHook(hook);
-        foreach (var n in nodes) { ReorderSpring.Cancel(n.Shift); n.View.RenderTransform = n.Original; n.View.Opacity = n.Opacity; }
+        ghostMovePending = ghostFlushQueued = false;
+        var preview = ghost;
+        ghost = null;
         Native.GetCursorPos(out var release);
-        var mergeTarget = accept && started ? activeMergeTarget : null;
-        var dropTarget = accept && started && mergeTarget == null && owner != null && window is DrawerWindow drawer && drawer.Contains(release)
-            ? drawer.HitDropTarget(drawer.Surface!.PointFromScreen(new Point(release.X, release.Y)), draggedIds) : null;
-        if (source.Tag is Entry srcEntry && srcEntry.IsAppFolder && dropTarget?.IsAppFolder == true)
-            dropTarget = null;
-        if (window is DrawerWindow dw)
-        {
-            dw.SetDropTarget(null);
-            ClearMergeHover(dw);
-        }
         try
         {
-            if (source.IsMouseCaptured) source.ReleaseMouseCapture();
-            if (started)
+            try
             {
-                if (accept && mergeTarget != null && owner != null && source.Tag is Entry draggedSingle && !draggedSingle.IsAppFolder && !IsMultiDrag)
+                if (hotkey) Native.UnregisterHotKey(window.Handle, 0x4D17);
+                if (hook != null) HwndSource.FromHwnd(window.Handle)?.RemoveHook(hook);
+                foreach (var n in nodes)
                 {
-                    state(false);
-                    ghost?.Close();
-                    owner.MergeEntriesToNewFolder(draggedSingle.Id, mergeTarget.Id);
+                    ReorderSpring.Cancel(n.Shift);
+                    n.View.RenderTransform = n.Original;
+                    n.View.Opacity = n.Opacity;
                 }
-                else if (accept && dropTarget != null && owner != null)
+                if (window is DrawerWindow dw)
                 {
-                    owner.BeginInternalDropProtection();
-                    try
-                    {
-                        state(false);
-                        ghost?.Close();
-                        owner.DropEntriesToTarget(dropTarget, draggedEntries.ToArray(), Native.IsControlDown());
-                    }
-                    finally { owner.EndInternalDropProtection(true); }
-                }
-                else
-                {
-                    state(false);
-                    if (accept && window.Contains(release) && destination >= 0 && !IsMultiDrag)
-                        commit(nodes.Select(n => ((Entry)n.View.Tag).Id).ToArray(), ((Entry)source.Tag).Id, destination);
+                    dw.SetDropTarget(null);
+                    ClearMergeHover(dw);
                 }
             }
-            else if (accept && !moved && !started && !ExceededScreenDragThreshold(release)) click();
+            finally
+            {
+                try { preview?.Close(); } catch (Exception error) { Program.Log(error); }
+                try { if (source.IsMouseCaptured) source.ReleaseMouseCapture(); }
+                finally { if (started) state(false); }
+            }
+
+            if (!accept || !window.IsVisible || window.Surface == null || !source.IsDescendantOf(window.Surface)) return;
+            if (!started)
+            {
+                if (!moved && !ExceededScreenDragThreshold(release)) click();
+                return;
+            }
+            if (!window.Contains(release) || !elements().Select(v => (v.Tag as Entry)?.Id).SequenceEqual(scope)) return;
+            var point = window.Surface.PointFromScreen(new Point(release.X, release.Y));
+            double dy = (scroll?.VerticalOffset ?? 0) - initialScroll;
+            var primary = (Entry)source.Tag;
+            var dropTarget = owner == null ? null : HitDropTargetCached(point, dy);
+            if (primary.IsAppFolder && dropTarget?.IsAppFolder == true) dropTarget = null;
+            if (dropTarget != null && owner != null)
+            {
+                owner.BeginInternalDropProtection();
+                try { owner.DropEntriesToTarget(dropTarget, draggedEntries.ToArray(), Native.IsControlDown()); }
+                finally { owner.EndInternalDropProtection(true); }
+            }
+            else if (owner != null && activeMergeTarget != null && HitMergeTargetCached(point, dy) == activeMergeTarget)
+                owner.MergeEntriesToNewFolder(primary.Id, activeMergeTarget.Id);
+            else if (!IsMultiDrag && (destination >= 0 || finished != null))
+                commit(scope, primary.Id, destination);
         }
-        finally { ghost?.Close(); }
+        finally { finished?.Invoke(); }
         if (started && focusBefore is DependencyObject target && Window.GetWindow(target) is GlassWindow active && Native.GetForegroundWindow() == active.Handle)
         {
             Keyboard.Focus(focusBefore);

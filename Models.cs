@@ -394,6 +394,8 @@ public sealed class Store
     void SaveCore(bool settings)
     {
         if (userProfile) ProfileLocation.RequireUserProfile(System.IO.Path.GetDirectoryName(FilePath)!);
+        if (Data.Entries.Select(e => e.Id).Distinct().Count() != Data.Entries.Count)
+            throw new InvalidDataException("图标 ID 重复，已保留上一次有效布局。");
         var order = OrderSignature();
         var tmp = FilePath + (settings ? ".settings-tmp" : ".tmp");
         using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
@@ -432,15 +434,21 @@ public sealed class Store
         IsFirstRun = false;
     }
 
-    public void SortScope(IReadOnlyList<string> scope, string source, int index)
+    public bool SortScope(IReadOnlyList<string> scope, string source, int index)
     {
-        var order = scope.ToList();
-        if (!order.Remove(source)) return;
-        order.Insert(Math.Clamp(index, 0, order.Count), source);
-        var byId = Data.Entries.ToDictionary(e => e.Id);
-        int n = 0;
-        for (int i = 0; i < Data.Entries.Count; i++)
-            if (scope.Contains(Data.Entries[i].Id)) Data.Entries[i] = byId[order[n++]];
+        // Validate the whole permutation before touching any slot. A stale drag may
+        // reference a dissolved folder or repeat a tile during a view refresh.
+        var ids = scope.ToHashSet();
+        if (ids.Count != scope.Count || !ids.Contains(source)) return false;
+        var slots = Enumerable.Range(0, Data.Entries.Count).Where(i => ids.Contains(Data.Entries[i].Id)).ToArray();
+        if (slots.Length != scope.Count || !slots.Select(i => Data.Entries[i].Id).SequenceEqual(scope)) return false;
+        var order = slots.Select(i => Data.Entries[i]).ToList();
+        int from = order.FindIndex(e => e.Id == source);
+        var item = order[from];
+        order.RemoveAt(from);
+        order.Insert(Math.Clamp(index, 0, order.Count), item);
+        for (int i = 0; i < slots.Length; i++) Data.Entries[slots[i]] = order[i];
+        return true;
     }
 
     // Reconcile only mirrored (desktop/system) entries. Manual entries and user ordering are untouched.

@@ -48,6 +48,8 @@ internal sealed class FolderOverlay : Grid
     readonly List<Border> pageTiles = new();
     readonly DispatcherTimer edgePageTimer = new() { Interval = TimeSpan.FromMilliseconds(360) };
     readonly DispatcherTimer outOfBoundsTimer = new() { Interval = TimeSpan.FromMilliseconds(110) };
+    readonly DispatcherTimer dragWatchTimer = new() { Interval = TimeSpan.FromMilliseconds(35) };
+    bool releasePending;
 
     string? folderId;
     string? contentFolderId;
@@ -121,14 +123,8 @@ internal sealed class FolderOverlay : Grid
         };
         PreviewMouseLeftButtonDown += (_, a) =>
         {
-            bool onDimmer = a.OriginalSource == dimmer;
-            if (!onDimmer && a.OriginalSource is Visual hit &&
-                (hit.IsDescendantOf(cardInner) || hit.IsDescendantOf(titleHost) ||
-                 hit.IsDescendantOf(prevPageBtn) || hit.IsDescendantOf(nextPageBtn)))
-                return;
-            string? cover = onDimmer || motion != null
-                ? drawer.HitFolderCover(a.GetPosition(drawer.Scroller)) : null;
-            a.Handled = HandlePresentationPress(onDimmer, cover);
+            if (a.OriginalSource == dimmer)
+                a.Handled = HandlePresentationPress(true, null);
         };
         dimmer.MouseRightButtonDown += (_, a) => { a.Handled = true; };
 
@@ -315,6 +311,17 @@ internal sealed class FolderOverlay : Grid
                 HandoffDragOutsideFolder();
         };
 
+        dragWatchTimer.Tick += (_, _) =>
+        {
+            if (!dragStarted) { dragWatchTimer.Stop(); return; }
+            bool released = !PointerSort.SkipLeftButtonPollingForTest && Native.GetAsyncKeyState(1) >= 0;
+            if (!drawer.IsVisible || !IsVisible || draggingSourceTile == null ||
+                (!PointerSort.SkipLeftButtonPollingForTest && !draggingSourceTile.IsMouseCaptured) ||
+                (released && releasePending))
+                CancelInternalDrag(commit: false);
+            releasePending = released;
+        };
+
         Theme.Changed += ApplyThemeVisuals;
         ApplyThemeVisuals();
     }
@@ -380,16 +387,10 @@ internal sealed class FolderOverlay : Grid
 
     internal bool HandlePresentationPress(bool onDimmer, string? cover)
     {
-        if (folderId == null || dragPressed || (!onDimmer && cover == null)) return false;
-        if (editingTitle)
-        {
-            if (!onDimmer) return false;
-            CommitTitleEdit();
-        }
-        else if (openingTarget && (cover == null || cover == folderId))
-            Close();
-        else
-            drawer.OpenFolder(cover ?? folderId);
+        if (folderId == null || (!onDimmer && cover == null)) return false;
+        if (dragPressed) return true;
+        if (editingTitle) CommitTitleEdit();
+        else if (openingTarget) Close();
         return true;
     }
 
@@ -821,6 +822,11 @@ internal sealed class FolderOverlay : Grid
             if (dragPressed && draggingSourceTile == root)
                 CancelInternalDrag(commit: false);
         };
+        root.Unloaded += (_, _) =>
+        {
+            if (dragPressed && draggingSourceTile == root)
+                CancelInternalDrag(commit: false);
+        };
 
         return root;
     }
@@ -860,10 +866,22 @@ internal sealed class FolderOverlay : Grid
 
     void StartInternalDrag()
     {
+        try { StartInternalDragCore(); }
+        catch { CancelInternalDrag(commit: false); throw; }
+    }
+
+    void StartInternalDragCore()
+    {
         if (draggingEntry == null || draggingSourceTile == null) return;
+        if (!drawer.IsVisible || !IsVisible || (!PointerSort.SkipLeftButtonPollingForTest && (Native.GetAsyncKeyState(1) & 0x8000) == 0))
+        {
+            CancelInternalDrag(commit: false);
+            return;
+        }
         dragStarted = true;
         owner.InternalDragging = true;
         CaptureDragNodeBounds();
+        if (!dragStarted || draggingEntry == null || draggingSourceTile == null) return;
 
         double iconSize = owner.Layout.DrawerIcon;
         var preview = Icons.View(owner.Icon(draggingEntry.Path, iconSize), iconSize);
@@ -880,24 +898,35 @@ internal sealed class FolderOverlay : Grid
         try
         {
             new System.Windows.Interop.WindowInteropHelper(ghostWin).EnsureHandle();
+            if (!dragStarted || !dragPressed) return;
             var h = ghostWin.Handle;
             Native.SetWindowLongPtr(h, -20, (nint)(Native.GetWindowLongPtr(h, -20).ToInt64() | 0x20));
             Native.GetCursorPos(out var pt);
             MoveDragGhost(ghostWin, pt);
             ghostWin.Show();
+            if (!dragStarted || !dragPressed) return;
             Native.SetWindowPos(h, -1, 0, 0, 0, 0, 0x213);
             dragGhost = ghostWin;
         }
         catch (Exception ex)
         {
             Program.Log(ex);
-            ghostWin.Close();
             CancelInternalDrag(commit: false);
             return;
         }
+        finally
+        {
+            if (dragGhost != ghostWin)
+            {
+                try { ghostWin.Close(); } catch { }
+            }
+        }
+        if (!dragStarted || dragGhost == null) return;
         draggingSourceTile.Opacity = 0;
         lastAppliedDragGhostPos = new(int.MinValue, int.MinValue);
         lastDragGhostMoveTick = 0;
+        releasePending = false;
+        dragWatchTimer.Start();
         UpdateInternalDrag();
     }
 
@@ -908,6 +937,7 @@ internal sealed class FolderOverlay : Grid
         if (drawer.Surface == null) return;
         foreach (var tile in pageTiles)
         {
+            if (!tile.IsDescendantOf(drawer.Surface)) { CancelInternalDrag(commit: false); return; }
             var topLeft = tile.TransformToAncestor(drawer.Surface).Transform(new Point(0, 0));
             var shift = new TranslateTransform();
             tile.RenderTransform = shift;
@@ -1042,40 +1072,18 @@ internal sealed class FolderOverlay : Grid
 
     void HandoffDragOutsideFolder()
     {
-        if (draggingEntry == null || folderId == null) return;
+        if (!dragStarted || draggingEntry == null || folderId == null) return;
         var movedEntry = draggingEntry;
-        var originFolderId = folderId;
-
-        edgePageTimer.Stop();
-        outOfBoundsTimer.Stop();
-        dragGhostMovePending = false;
-        dragGhostFlushQueued = false;
-        pendingOutOfBounds = false;
-        edgePageDirection = 0;
-
-        if (draggingSourceTile is { IsMouseCaptured: true }) draggingSourceTile.ReleaseMouseCapture();
-        dragGhost?.Close();
-        dragGhost = null;
-        foreach (var n in dragNodes) { ReorderSpring.Cancel(n.Shift); n.Tile.RenderTransform = Transform.Identity; }
-        dragNodes.Clear();
-        dragPressed = false;
-        dragStarted = false;
-        draggingSourceTile = null;
-        draggingEntry = null;
-        owner.InternalDragging = false;
-
-        // Move item out of folder to main grid (auto-dissolves folder if <= 1 item remains)
-        owner.MoveEntryOutOfFolder(originFolderId, movedEntry.Id);
-
-        // Smoothly close folder and seamlessly continue dragging the item in main grid!
+        CancelInternalDrag(commit: false);
         Close();
-        drawer.BeginSeamlessDragForEntry(movedEntry.Id);
+        drawer.BeginSeamlessDragForEntry(movedEntry);
     }
 
     void CancelInternalDrag(bool commit)
     {
         edgePageTimer.Stop();
         outOfBoundsTimer.Stop();
+        dragWatchTimer.Stop();
         dragGhostMovePending = false;
         dragGhostFlushQueued = false;
         pendingOutOfBounds = false;
@@ -1090,20 +1098,20 @@ internal sealed class FolderOverlay : Grid
         dragStarted = false;
         dragPendingIndex = -1;
 
-        if (draggingSourceTile != null)
-        {
-            draggingSourceTile.Opacity = 1;
-            if (draggingSourceTile.IsMouseCaptured) draggingSourceTile.ReleaseMouseCapture();
-            draggingSourceTile = null;
-        }
+        var source = draggingSourceTile;
+        draggingSourceTile = null;
         draggingEntry = null;
-
-        foreach (var n in dragNodes) { ReorderSpring.Cancel(n.Shift); n.Tile.RenderTransform = Transform.Identity; }
-        dragNodes.Clear();
-
-        dragGhost?.Close();
+        var oldGhost = dragGhost;
         dragGhost = null;
         if (wasStarted) owner.InternalDragging = false;
+        try { oldGhost?.Close(); } catch (Exception error) { Program.Log(error); }
+        if (source != null)
+        {
+            source.Opacity = 1;
+            if (source.IsMouseCaptured) source.ReleaseMouseCapture();
+        }
+        foreach (var n in dragNodes) { ReorderSpring.Cancel(n.Shift); n.Tile.RenderTransform = Transform.Identity; }
+        dragNodes.Clear();
 
         if (commit && wasStarted && entry != null && fid != null && targetIdx >= 0)
             owner.ReorderFolderItem(fid, entry.Id, targetIdx);

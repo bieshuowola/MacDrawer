@@ -39,6 +39,13 @@ internal static partial class SelfTests
 
         try
         {
+            if (args.Contains("--drag-live"))
+            {
+                TestLiveFolderDrag(app, outDir);
+                Pass(nameof(TestLiveFolderDrag));
+                File.WriteAllLines(Path.Combine(outDir, "selftest-report.txt"), log);
+                return 0;
+            }
             TestAnimationDiagnosticsAndVisualDetector();
             TestVisualMonitorArming();
             Pass("Animation diagnostics ring, visual arming/modes, five controlled pixel anomalies, incident retention, long idle, and cycle overhead");
@@ -111,6 +118,9 @@ internal static partial class SelfTests
 
             TestSilentAutostartAndStartupNormalization(app);
             Pass(nameof(TestSilentAutostartAndStartupNormalization));
+
+            TestDragGhostOrphanCleanup(app, outDir);
+            Pass(nameof(TestDragGhostOrphanCleanup));
 
             File.WriteAllLines(Path.Combine(outDir, "selftest-report.txt"), log);
             Console.WriteLine(string.Join(Environment.NewLine, log));
@@ -2535,7 +2545,8 @@ internal static partial class SelfTests
             Rect rect = overlay.PresentedCardRect;
             double alpha = card.Opacity;
             double coverAlpha = covers[id].Opacity;
-            Assert(overlay.HandlePresentationPress(onDimmer: cover == null, cover), "Presentation owns the interruption");
+            if (opens) drawer.OpenFolder(id);
+            else Assert(overlay.HandlePresentationPress(onDimmer: cover == null, cover), "Presentation owns the interruption");
             Assert(overlay.IsOpen == opens && overlay.OpenFolderId == id &&
                 overlay.AnimationProgress == before && overlay.PresentedCardRect == rect &&
                 card.Opacity == alpha && Math.Abs(covers[id].Opacity - coverAlpha) < 1e-9,
@@ -2581,7 +2592,8 @@ internal static partial class SelfTests
                 "Rapid switches settle to one fully open presentation with the previous cover restored");
             Assert(HitCover(b.Id) == b.Id, "The dimmer can resolve the presented cover at zero opacity");
             Rect smallCard = overlay.PresentedCardRect;
-            Assert(overlay.HandlePresentationPress(onDimmer: true, a.Id) && overlay.PresentedCardRect == smallCard &&
+            drawer.OpenFolder(a.Id);
+            Assert(overlay.PresentedCardRect == smallCard &&
                 overlay.CurrentCardRect.Height > smallCard.Height, "Switch to a larger folder keeps the displayed bounds");
             Frame(8);
             Assert(overlay.PresentedCardRect == smallCard, "The larger card starts from the existing card bounds");
@@ -2591,7 +2603,7 @@ internal static partial class SelfTests
             Settle();
             Assert(overlay.PresentedCardRect == overlay.CurrentCardRect && covers[b.Id].Opacity == 1 && covers[a.Id].Opacity == 0,
                 "The larger card fully settles");
-            Assert(overlay.HandlePresentationPress(onDimmer: true, b.Id), "Switch back to the second folder");
+            drawer.OpenFolder(b.Id);
             Settle();
             Press(null, false, b.Id);
             Settle();
@@ -2609,12 +2621,107 @@ internal static partial class SelfTests
         }
     }
 
+    static void TestLiveFolderDrag(Application app, string outDir)
+    {
+        var (root, entries) = CreateFolderTestProfile(outDir, 10);
+        using var ctrl = CreateFolderTestController(app, root, entries);
+        var store = ctrl.Store;
+        var a = store.CreateFolder(entries[0].Id, entries[1].Id)!;
+        var b = store.CreateFolder(entries[2].Id, entries[3].Id)!;
+        store.Data.ReducedMotion = false;
+        store.Save();
+        var drawer = ShowFolderTestDrawer(app, ctrl);
+        drawer.Activate();
+        Pump(app, 300);
+        FrameworkElement Tile(string id) => drawer.SortTiles().Single(t => ((Entry)t.Tag).Id == id);
+        Point Center(FrameworkElement t) => t.PointToScreen(new Point(t.ActualWidth / 2, t.ActualHeight * .43));
+        void Move(Point p) { Native.MovePointer((int)p.X, (int)p.Y); Pump(app, 90); }
+        void Button(bool down) { Native.TestButton(down); Pump(app, 80); }
+        void Click(string id) { Move(Center(Tile(id))); Button(true); Button(false); Pump(app, 360); }
+        void Clean()
+        {
+            Assert(!ctrl.InternalDragging && PointerSort.Active == null && Mouse.Captured == null &&
+                !app.Windows.OfType<Window>().Any(w => w.IsVisible && w.Title.EndsWith("drag preview")), "No capture or preview left");
+            Assert(drawer.SortTiles().Select(Center).Distinct().Count() == drawer.SortTiles().Count, "Distinct grid positions");
+        }
+        Native.GetCursorPos(out var saved);
+        try
+        {
+            var id = entries[4].Id;
+            Move(Center(Tile(id))); Button(true); Move(Center(Tile(a.Id))); Pump(app, 650);
+            Assert(ctrl.InternalDragging && !a.ItemIds.Contains(id) && !new Store(root).GetFolder(a.Id)!.ItemIds.Contains(id), "Hover is preview only");
+            Button(false); Pump(app, 200);
+            Assert(new Store(root).GetFolder(a.Id)!.ItemIds.Count(x => x == id) == 1, "Release commits once");
+            Clean();
+            Click(a.Id);
+            Assert(drawer.FolderView.OpenFolderId == a.Id, "Click opens first folder");
+            Click(b.Id);
+            Assert(!drawer.IsFolderOpen, "Outside click over second cover only closes");
+            Click(a.Id);
+            var child = FolderTestVisuals(drawer.FolderView).OfType<Border>().Single(t => t.Tag is Entry e && e.Id == id);
+            Move(Center(child)); Button(true); Move(Center(Tile(b.Id))); Pump(app, 600);
+            Assert(ctrl.InternalDragging && a.ItemIds.Contains(id) && !b.ItemIds.Contains(id), "Handoff retains membership");
+            Button(false); Pump(app, 300);
+            Assert(!a.ItemIds.Contains(id) && new Store(root).GetFolder(b.Id)!.ItemIds.Contains(id), "Release transfers between folders");
+            Clean();
+            Click(b.Id);
+            child = FolderTestVisuals(drawer.FolderView).OfType<Border>().Single(t => t.Tag is Entry e && e.Id == id);
+            Move(Center(child)); Button(true); Move(Center(Tile(a.Id))); Pump(app, 400);
+            Assert(ctrl.InternalDragging, "Cancel fixture started");
+            ctrl.CloseDrawer(force: true); Pump(app, 400); Button(false);
+            Assert(!drawer.IsVisible && b.ItemIds.Contains(id), "Close cancels handoff");
+            Clean();
+            ctrl.OpenDrawer(); Pump(app, 500);
+            Click(b.Id);
+            Assert(drawer.FolderView.OpenFolderId == b.Id, "Reopened drawer responds");
+            child = FolderTestVisuals(drawer.FolderView).OfType<Border>().Single(t => t.Tag is Entry e && e.Id == id);
+            Move(Center(child)); Button(true);
+            var first = Tile(a.Id);
+            Move(first.PointToScreen(new Point(3, first.ActualHeight / 2))); Pump(app, 400);
+            Assert(ctrl.InternalDragging && b.ItemIds.Contains(id), "Drag out is reversible before release");
+            Button(false); Pump(app, 250);
+            Assert(FolderTestVisibleIds(drawer)[0] == id && !b.ItemIds.Contains(id), "Drag out commits at first slot");
+            Clean();
+            for (int n = 0; n < 5; n++)
+            {
+                var before = FolderTestVisibleIds(drawer);
+                Move(Center(Tile(before[^1]))); Button(true);
+                first = Tile(before[0]);
+                Move(first.PointToScreen(new Point(4, first.ActualHeight / 2)));
+                Button(false); Pump(app, 130);
+                var after = FolderTestVisibleIds(drawer);
+                Assert(after.SequenceEqual(before.TakeLast(1).Concat(before.SkipLast(1))) &&
+                    new Store(root).Data.Entries.Select(e => e.Id).Distinct().Count() == entries.Length + 2, "Repeated grid reorder preserves all IDs");
+                Clean();
+            }
+        }
+        finally
+        {
+            if ((Native.GetAsyncKeyState(1) & 0x8000) != 0) Native.TestButton(false);
+            Native.SetCursorPos(saved.X, saved.Y);
+        }
+    }
+
     static void TestNativeDrawerInteractionsRegression(Application app, string artifactsDir)
     {
         var (root, entries) = CreateFolderTestProfile(artifactsDir, 5);
         using var controller = CreateFolderTestController(app, root, entries);
         var drawer = ShowFolderTestDrawer(app, controller);
         var expected = entries.Select(e => e.Id).ToArray();
+        Assert(!controller.Store.SortScope(expected.Append(expected[0]).ToArray(), expected[3], 0) &&
+            !controller.Store.SortScope(expected.Append("missing").ToArray(), expected[3], 0) &&
+            controller.Store.Data.Entries.Select(e => e.Id).SequenceEqual(expected), "Invalid scopes never partially reorder entries");
+        var data = controller.Store.Data.Entries;
+        var configPath = Path.Combine(root, "config.json");
+        var original = File.ReadAllBytes(configPath);
+        data.Add(data[0]);
+        try
+        {
+            controller.Store.Save();
+            Assert(false, "Duplicate IDs must be rejected");
+        }
+        catch (InvalidDataException) { Assert(File.ReadAllBytes(configPath).SequenceEqual(original), "Last good file remains intact"); }
+        finally { data.RemoveAt(data.Count - 1); }
         controller.CommitSort(FolderTestVisibleIds(drawer), expected[3], 0);
         var sorted = new[] { expected[3], expected[0], expected[1], expected[2], expected[4] };
         Assert(FolderTestVisibleIds(drawer).SequenceEqual(sorted) &&
@@ -2968,6 +3075,103 @@ internal static partial class SelfTests
         }
         finally
         {
+            try { Directory.Delete(isolatedProfile, true); } catch { }
+        }
+    }
+
+    static void TestDragGhostOrphanCleanup(Application app, string outDir)
+    {
+        string isolatedProfile = Path.Combine(Path.GetTempPath(), "MacDrawer-drag-ghost-cleanup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isolatedProfile);
+        try
+        {
+            using var ctrl = new Controller(app, isolatedProfile, enableTrayAndHooks: false);
+            var drawer = ctrl.EnsureDrawer();
+            ctrl.OpenDrawer();
+            Pump(app, 220);
+            Assert(drawer.IsVisible, "Drawer should be visible before drag ghost test");
+
+            var tiles = drawer.SortTiles();
+            Assert(tiles.Count > 0, "Drawer should have at least one tile for drag ghost test");
+            var srcTile = tiles[0];
+
+            var ctor = typeof(PointerSort).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)[0];
+            var startMethod = typeof(PointerSort).GetMethod("Start", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var updateMethod = typeof(PointerSort).GetMethod("Update", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var ownerField = typeof(PointerSort).GetField("owner", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var sortAllowedField = typeof(PointerSort).GetField("sortAllowed", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var reducedField = typeof(PointerSort).GetField("reducedMotion", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+            PointerSort CreateAndStartGhost()
+            {
+                var session = (PointerSort)ctor.Invoke(new object?[]
+                {
+                    srcTile, drawer, (Func<IReadOnlyList<FrameworkElement>>)(() => drawer.SortTiles()), null,
+                    (Action<IReadOnlyList<string>, string, int>)((_, _, _) => { }),
+                    (Action<bool>)(active => ctrl.InternalDragging = active),
+                    (Action)(() => { }),
+                    new Point(10, 10),
+                    new Native.Point(10, 10)
+                });
+                ownerField.SetValue(session, ctrl);
+                sortAllowedField.SetValue(session, (Func<bool>)(() => true));
+                reducedField.SetValue(session, true);
+                PointerSort.Active = session;
+                startMethod.Invoke(session, null);
+                Pump(app, 60);
+                return session;
+            }
+
+            // Case 1: Force-closing drawer while dragging must destroy ghost window immediately.
+            PointerSort.SkipLeftButtonPollingForTest = true;
+            try
+            {
+                var s1 = CreateAndStartGhost();
+                nint h1 = s1.GhostHandle;
+                Assert(PointerSort.Active == s1 && h1 != 0 && Native.IsWindowVisible(h1),
+                    "Case 1: Drag ghost window must be visible when drag starts");
+
+                ctrl.CloseDrawer(force: true, trigger: "selftest-drag-close");
+                Pump(app, 180);
+                Assert(PointerSort.Active == null, "Case 1: PointerSort.Active must be cleared when drawer closes");
+                Assert(!Native.IsWindowVisible(h1), "Case 1: Ghost window must not remain visible after drawer closes");
+                Assert(!ctrl.InternalDragging, "Case 1: InternalDragging must be reset after drawer closes");
+            }
+            finally { PointerSort.SkipLeftButtonPollingForTest = false; }
+
+            // Case 2: With production polling enabled (left button released), timer Update() must auto-cancel ghost.
+            ctrl.OpenDrawer();
+            Pump(app, 220);
+            Assert(drawer.IsVisible, "Case 2: Drawer should reopen cleanly");
+            tiles = drawer.SortTiles();
+            srcTile = tiles[0];
+
+            PointerSort.SkipLeftButtonPollingForTest = true;
+            PointerSort s2;
+            nint h2;
+            try
+            {
+                s2 = CreateAndStartGhost();
+                h2 = s2.GhostHandle;
+                Assert(PointerSort.Active == s2 && h2 != 0 && Native.IsWindowVisible(h2),
+                    "Case 2: Drag ghost window must be visible before watchdog check");
+            }
+            finally { PointerSort.SkipLeftButtonPollingForTest = false; }
+
+            updateMethod.Invoke(s2, new object?[] { true });
+            Pump(app, 60);
+            Assert(PointerSort.Active == null, "Case 2: Watchdog must cancel drag when mouse button is not held");
+            Assert(!Native.IsWindowVisible(h2), "Case 2: Ghost window must be closed when mouse button is not held");
+
+            // Visual proof screenshot after cleanup
+            string proofPath = Path.Combine(outDir, "drag-ghost-cleanup-proof.png");
+            RenderElementToPng(drawer.Surface!, proofPath);
+            Assert(File.Exists(proofPath) && new FileInfo(proofPath).Length > 0, "Visual proof PNG must be generated");
+        }
+        finally
+        {
+            PointerSort.SkipLeftButtonPollingForTest = false;
+            PointerSort.CancelActive();
             try { Directory.Delete(isolatedProfile, true); } catch { }
         }
     }

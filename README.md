@@ -15,7 +15,7 @@
 ## 系统要求
 
 - **操作系统**：Windows 10 2004（Build 19041）或 Windows 11（64 位 / x64）
-- **运行环境**：[.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0)（`v1.1.4` 为框架依赖构建，体积轻巧，首次运行前需确保已安装）
+- **运行环境**：[.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0)（`v1.1.6` 为框架依赖构建，体积轻巧，首次运行前需确保已安装）
 
 可通过以下命令快速安装 `.NET 8 Desktop Runtime (x64)`：
 
@@ -25,18 +25,18 @@ winget install Microsoft.DotNet.DesktopRuntime.8
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/bieshuowola/MacDrawer/releases/latest) 页面下载 `v1.1.4`：
+前往 [Releases](https://github.com/bieshuowola/MacDrawer/releases/latest) 页面下载 `v1.1.6`：
 
 | 文件 | 说明 |
 | --- | --- |
-| `MacDrawer-1.1.4-win-x64-Setup.exe` | **推荐安装版**（当前用户目录免管理员权限安装，可选创建桌面快捷方式与开机自启） |
-| `MacDrawer-1.1.4-win-x64-Portable.zip` | **便携免安装版**（解压后直接运行 `MacDrawer.exe`） |
+| `MacDrawer-1.1.6-win-x64-Setup.exe` | **推荐安装版**（当前用户目录免管理员权限安装，可选创建桌面快捷方式与开机自启） |
+| `MacDrawer-1.1.6-win-x64-Portable.zip` | **便携免安装版**（解压后直接运行 `MacDrawer.exe`） |
 | `SHA256SUMS.txt` | 各发布文件的 SHA-256 校验值 |
 
 校验下载文件完整性（PowerShell）：
 
 ```powershell
-Get-FileHash .\MacDrawer-1.1.4-win-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\MacDrawer-1.1.6-win-x64-Setup.exe -Algorithm SHA256
 ```
 
 ## 使用说明

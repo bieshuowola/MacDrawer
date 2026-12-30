@@ -489,7 +489,8 @@ internal sealed class DrawerWindow : GlassWindow
         };
         scroll.PreviewMouseLeftButtonUp += (_, _) => EndMarquee();
         scroll.LostMouseCapture += (_, _) => EndMarquee();
-        IsVisibleChanged += (_, _) => { if (!IsVisible) { CloseFolderImmediate(); DismissTileTip(); EndMarquee(); } };
+        IsVisibleChanged += (_, _) => { if (!IsVisible) { PointerSort.CancelActive(); CloseFolderImmediate(); DismissTileTip(); EndMarquee(); } };
+        Closing += (_, _) => { PointerSort.CancelActive(); CloseFolderImmediate(); };
 
         var background = new ContextMenu();
         background.Opened += (_, _) =>
@@ -1040,17 +1041,20 @@ internal sealed class DrawerWindow : GlassWindow
         }
     }
 
-    internal void BeginSeamlessDragForEntry(string entryId)
+    internal void BeginSeamlessDragForEntry(Entry entry)
     {
-        Render();
+        if (entry.FolderId is not { } origin || !IsVisible) return;
+        // Project the child into the grid only for the drag. Esc/capture loss
+        // must leave membership and the persisted order completely untouched.
+        RenderCore(entry);
         UpdateLayout();
-        if (!tiles.TryGetValue(entryId, out var tile) || tile.Tag is not Entry entry) return;
+        if (!tiles.TryGetValue(entry.Id, out var tile)) { Render(); return; }
         PointerSort.StartSeamless(
             tile,
             this,
             () => SortTiles(),
             scroll,
-            (ids, id, index) => owner.CommitSort(ids, id, index),
+            (ids, id, index) => owner.MoveEntryOutOfFolder(origin, id, index < 0 ? null : index),
             active => owner.InternalDragging = active,
             external: entry.IsAppFolder ? null : () =>
             {
@@ -1064,7 +1068,7 @@ internal sealed class DrawerWindow : GlassWindow
             },
             reducedMotion: owner.Store.Data.ReducedMotion,
             owner: owner,
-            sortAllowed: () => owner.Store.Data.Mode == "自定义");
+            sortAllowed: () => owner.Store.Data.Mode == "自定义", finished: Render);
     }
 
     internal void SetDropTarget(Entry? target)
@@ -1289,7 +1293,9 @@ internal sealed class DrawerWindow : GlassWindow
     internal void CloseFolderImmediate() => folderOverlay.CloseImmediate();
     internal void RefreshOpenFolder() => folderOverlay.Refresh();
 
-    public void Render()
+    public void Render() => RenderCore(null);
+
+    void RenderCore(Entry? preview)
     {
         var current = pendingAnchor ?? CaptureScrollAnchor();
         UpdateModeVisuals();
@@ -1309,6 +1315,8 @@ internal sealed class DrawerWindow : GlassWindow
         var entries = owner.Store.Data.Entries.Where(e => q.Length == 0 ? e.IsTopLevelInDrawer :
             e.InDrawer && !e.IsAppFolder && (e.Name.Contains(q, StringComparison.CurrentCultureIgnoreCase) ||
                 e.Path.Contains(q, StringComparison.CurrentCultureIgnoreCase))).ToList();
+        if (preview != null && q.Length == 0 && !entries.Contains(preview))
+            entries.Add(preview); // Keep existing drop targets under the pointer during handoff.
         var organized = Alphabet.Groups(entries, owner.Store.Data.Mode)
             .Select(g => (Key: "group:" + g.Key, Title: g.Key, Items: g.ToArray()))
             .ToList();
@@ -1348,8 +1356,8 @@ internal sealed class DrawerWindow : GlassWindow
 
         Border? FindReusableTile(Entry e)
         {
-            if (!string.IsNullOrEmpty(e.Path) && oldByPath.TryGetValue(e.Path, out var byPath)) return byPath;
-            return oldById.TryGetValue(e.Id, out var byId) ? byId : null;
+            if (oldById.TryGetValue(e.Id, out var byId)) return byId;
+            return !string.IsNullOrEmpty(e.Path) && oldByPath.TryGetValue(e.Path, out var byPath) ? byPath : null;
         }
 
         var reusedTiles = new HashSet<Border>();
